@@ -1,19 +1,19 @@
 """Brewed to Perfection: a sleepy owl barista's first latte art.
 
-Procedural storybook painting with Pillow, drawn at 2x and downscaled
-to a smooth 1024x1024 PNG at /output/entry.png. The frozen moment:
-one eye half-shut, feathers ruffled, tongue out in concentration,
-pouring steamed milk into a huge mug whose crooked heart has one
-enormous lobe, one tiny lobe and a bent tip.
+Pure-stdlib procedural storybook painting (no Pillow), rendered at 2x and
+downscaled to a smooth 1024x1024 PNG. One eye half-shut, feathers ruffled,
+tongue out in concentration, pouring steamed milk into a huge mug whose
+crooked heart has one enormous lobe, one tiny lobe and a bent tip.
 """
 import math
 import os
 import random
-
-from PIL import Image, ImageDraw, ImageFont
+import struct
+import zlib
 
 S = 2
-W = 1024 * S
+N = 1024
+W = N * S
 rng = random.Random(20261220)
 
 WALL = (250, 232, 204)
@@ -32,342 +32,376 @@ COFFEE = (110, 66, 38)
 CREAM = (255, 248, 232)
 INK = (74, 48, 36)
 PINK = (242, 156, 148)
+SILVER = (198, 206, 214)
+SILVER_D = (150, 162, 176)
+
+FONT = {
+    "A": ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+    "C": ["01110", "10001", "10000", "10000", "10000", "10001", "01110"],
+    "D": ["11110", "10001", "10001", "10001", "10001", "10001", "11110"],
+    "E": ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
+    "F": ["11111", "10000", "10000", "11110", "10000", "10000", "10000"],
+    "H": ["10001", "10001", "10001", "11111", "10001", "10001", "10001"],
+    "I": ["01110", "00100", "00100", "00100", "00100", "00100", "01110"],
+    "L": ["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
+    "M": ["10001", "11011", "10101", "10101", "10001", "10001", "10001"],
+    "N": ["10001", "11001", "10101", "10011", "10001", "10001", "10001"],
+    "O": ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+    "P": ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
+    "R": ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
+    "S": ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+    "T": ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
+    "W": ["10001", "10001", "10001", "10101", "10101", "11011", "10001"],
+    "Y": ["10001", "10001", "01010", "00100", "00100", "00100", "00100"],
+    "Z": ["11111", "00001", "00010", "00100", "01000", "10000", "11111"],
+    "1": ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
+    "3": ["11110", "00001", "00001", "01110", "00001", "00001", "11110"],
+    "4": ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
+    ".": ["00000", "00000", "00000", "00000", "00000", "01100", "01100"],
+    " ": ["00000"] * 7,
+}
 
 
-def sc(box):
-    return [v * S for v in box]
+class Canvas:
+    def __init__(self, bg):
+        self.buf = bytearray(bytes(bg) * (W * W))
 
+    def _span(self, y, x0, x1, c):
+        if y < 0 or y >= W:
+            return
+        x0 = max(0, x0)
+        x1 = min(W - 1, x1)
+        if x1 < x0:
+            return
+        i = (y * W + x0) * 3
+        self.buf[i:i + (x1 - x0 + 1) * 3] = bytes(c) * (x1 - x0 + 1)
 
-def pts(seq):
-    return [(x * S, y * S) for x, y in seq]
+    def rect(self, x0, y0, x1, y1, c):
+        for y in range(int(y0 * S), int(y1 * S) + 1):
+            self._span(y, int(x0 * S), int(x1 * S), c)
 
+    def el(self, cx, cy, rx, ry, c):
+        cx, cy, rx, ry = cx * S, cy * S, rx * S, ry * S
+        for y in range(int(cy - ry), int(cy + ry) + 1):
+            t = (y - cy) / ry if ry else 0
+            if abs(t) > 1:
+                continue
+            dx = rx * math.sqrt(1 - t * t)
+            self._span(y, int(cx - dx), int(cx + dx), c)
 
-class Painter:
-    def __init__(self):
-        self.img = Image.new("RGB", (W, W), WALL)
-        self.d = ImageDraw.Draw(self.img, "RGBA")
+    def rr(self, x0, y0, x1, y1, r, c):
+        self.rect(x0 + r, y0, x1 - r, y1, c)
+        self.rect(x0, y0 + r, x1, y1 - r, c)
+        for cx, cy in [(x0 + r, y0 + r), (x1 - r, y0 + r),
+                       (x0 + r, y1 - r), (x1 - r, y1 - r)]:
+            self.el(cx, cy, r, r, c)
 
-    def rr(self, box, r, fill, outline=None, width=1):
-        self.d.rounded_rectangle(sc(box), r * S, fill=fill,
-                                 outline=outline, width=width * S)
+    def poly(self, pts, c):
+        pts = [(x * S, y * S) for x, y in pts]
+        ymin = int(min(p[1] for p in pts))
+        ymax = int(max(p[1] for p in pts))
+        edges = list(zip(pts, pts[1:] + pts[:1]))
+        for y in range(ymin, ymax + 1):
+            xs = []
+            for (ax, ay), (bx, by) in edges:
+                if (ay <= y < by) or (by <= y < ay):
+                    xs.append(ax + (y - ay) * (bx - ax) / (by - ay))
+            xs.sort()
+            for i in range(0, len(xs) - 1, 2):
+                self._span(y, int(xs[i]), int(xs[i + 1]), c)
 
-    def el(self, box, fill, outline=None, width=1):
-        self.d.ellipse(sc(box), fill=fill, outline=outline, width=width * S)
-
-    def poly(self, seq, fill, outline=None, width=1):
-        self.d.polygon(pts(seq), fill=fill, outline=outline, width=width * S)
-
-    def line(self, seq, fill, width=3):
-        self.d.line(pts(seq), fill=fill, width=width * S, joint="curve")
-
-    def arc(self, box, a0, a1, fill, width=3):
-        self.d.arc(sc(box), a0, a1, fill=fill, width=width * S)
-
-    def chord(self, box, a0, a1, fill, outline=None, width=1):
-        self.d.chord(sc(box), a0, a1, fill=fill, outline=outline,
-                     width=width * S)
-
-    def curve(self, p0, p1, p2, fill, width=3, steps=40):
-        seq = []
+    def line(self, p0, p1, width, c):
+        dist = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+        steps = max(1, int(dist / max(2, width / 3)))
         for i in range(steps + 1):
             t = i / steps
-            x = (1 - t) ** 2 * p0[0] + 2 * (1 - t) * t * p1[0] + t * t * p2[0]
-            y = (1 - t) ** 2 * p0[1] + 2 * (1 - t) * t * p1[1] + t * t * p2[1]
-            seq.append((x, y))
-        self.line(seq, fill, width)
+            self.el(p0[0] + (p1[0] - p0[0]) * t,
+                    p0[1] + (p1[1] - p0[1]) * t, width / 2, width / 2, c)
 
-    def font(self, size):
-        for path in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-                     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
-            try:
-                return ImageFont.truetype(path, size * S)
-            except OSError:
-                continue
-        return ImageFont.load_default(size=size * S)
+    def path(self, pts, width, c):
+        for a, b in zip(pts, pts[1:]):
+            self.line(a, b, width, c)
 
-    def text(self, xy, s, size, fill=INK, anchor="mm", angle=0):
-        if angle:
-            layer = Image.new("RGBA", (420 * S, 140 * S), (0, 0, 0, 0))
-            ld = ImageDraw.Draw(layer)
-            ld.text((210 * S, 70 * S), s, font=self.font(size), fill=fill,
-                    anchor="mm", align="center")
-            layer = layer.rotate(angle, resample=Image.BICUBIC, expand=True)
-            self.img.paste(layer, (int((xy[0] - 210) * S),
-                                   int((xy[1] - 70) * S)), layer)
-            self.d = ImageDraw.Draw(self.img, "RGBA")
-        else:
-            self.d.text((xy[0] * S, xy[1] * S), s, font=self.font(size),
-                        fill=fill, anchor=anchor, align="center")
-
-    def feathers(self, cx, cy, r, n, color, squash=0.8):
-        for _ in range(n):
-            a = rng.uniform(0, math.tau)
-            x = cx + math.cos(a) * r * rng.uniform(0.25, 1.0)
-            y = cy + math.sin(a) * r * squash * rng.uniform(0.25, 1.0)
-            ln = rng.uniform(12, 30)
-            self.arc([x - ln, y - ln * 0.6, x + ln, y + ln * 0.6],
-                     15, 165, color, 3)
-
-    def steam(self, x, y, h=120, color=(255, 255, 255, 190), width=9):
-        seq = []
+    def curve(self, p0, p1, p2, width, c):
+        pts = []
         for i in range(41):
             t = i / 40
-            seq.append((x + math.sin(t * math.tau * 1.4) * 20 * (0.4 + t),
-                        y - h * t))
-        self.line(seq, color, width)
+            pts.append(((1 - t) ** 2 * p0[0] + 2 * (1 - t) * t * p1[0] + t * t * p2[0],
+                        (1 - t) ** 2 * p0[1] + 2 * (1 - t) * t * p1[1] + t * t * p2[1]))
+        self.path(pts, width, c)
+
+    def arc(self, cx, cy, rx, ry, a0, a1, width, c):
+        pts = []
+        for i in range(37):
+            a = math.radians(a0 + (a1 - a0) * i / 36)
+            pts.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
+        self.path(pts, width, c)
+
+    def text(self, s, cx, y, scale, c):
+        width = len(s) * 6 * scale - scale
+        x = cx - width / 2
+        for ch in s.upper():
+            glyph = FONT.get(ch, FONT[" "])
+            for row, bits in enumerate(glyph):
+                for col, bit in enumerate(bits):
+                    if bit == "1":
+                        self.rect(x + col * scale, y + row * scale,
+                                  x + (col + 1) * scale - 1,
+                                  y + (row + 1) * scale - 1, c)
+            x += 6 * scale
+
+    def png_bytes(self):
+        raw = bytearray()
+        buf = self.buf
+        row = W * 3
+        for y in range(N):
+            raw.append(0)
+            top = (2 * y) * row
+            bot = top + row
+            for x in range(N):
+                i = top + 6 * x
+                j = bot + 6 * x
+                raw.append((buf[i] + buf[i + 3] + buf[j] + buf[j + 3]) // 4)
+                raw.append((buf[i + 1] + buf[i + 4] + buf[j + 1] + buf[j + 4]) // 4)
+                raw.append((buf[i + 2] + buf[i + 5] + buf[j + 2] + buf[j + 5]) // 4)
+
+        def chunk(kind, data):
+            return (struct.pack(">I", len(data)) + kind + data +
+                    struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+        ihdr = struct.pack(">IIBBBBB", N, N, 8, 2, 0, 0, 0)
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) +
+                chunk(b"IDAT", zlib.compress(bytes(raw), 9)) +
+                chunk(b"IEND", b""))
+
+
+def blend(a, b, t):
+    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
 
 
 def paint():
-    p = Painter()
-    d = p.d
-    # ---- cafe wall, morning gradient
-    for i in range(64):
-        t = i / 63
-        col = tuple(int(WALL[j] + (WALL_D[j] - WALL[j]) * t) for j in range(3))
-        d.rectangle([0, i * 16 * S, W, (i + 1) * 16 * S], fill=col)
-    # arched sunrise window, left
-    p.rr([56, 84, 330, 520], 130, WOOD_D)
-    p.rr([76, 104, 310, 500], 112, (255, 214, 150))
-    p.el([120, 300, 290, 470], (252, 178, 92))          # rising sun
-    p.el([146, 326, 264, 444], (255, 206, 120))
-    for bx, by, bs in [(120, 190, 16), (196, 156, 12), (258, 214, 14)]:
-        p.arc([bx - bs, by - bs * 0.6, bx + bs, by + bs * 0.6], 200, 340,
-              (146, 96, 70), 4)                        # dawn birds
-        p.arc([bx, by - bs * 0.6, bx + 2 * bs, by + bs * 0.6], 200, 340,
-              (146, 96, 70), 4)
-    p.poly([(76, 500), (160, 420), (240, 478), (310, 430), (310, 500)],
-           (196, 138, 96))                              # rooftops
-    p.line([(193, 104), (193, 500)], WOOD_D, 10)
-    p.line([(76, 308), (310, 308)], WOOD_D, 10)
-    p.rr([44, 500, 342, 532], 8, WOOD)                  # sill + plant
-    p.poly([(268, 500), (322, 500), (312, 452), (278, 452)], (198, 96, 72))
-    for a in range(-70, 80, 24):
-        rad = math.radians(a - 90)
-        p.curve((295, 456), (295 + math.cos(rad) * 34, 456 + math.sin(rad) * 40),
-                (295 + math.cos(rad) * 52, 456 + math.sin(rad) * 62),
-                (86, 150, 88), 9)
-    # hanging lamps with warm glow
+    d = Canvas(WALL)
+    # cafe wall with a warm gradient and speckles
+    for y in range(0, 780, 4):
+        d.rect(0, y, 1024, y + 4, blend(WALL, WALL_D, y / 780))
+    for _ in range(160):
+        x, y = rng.uniform(0, 1024), rng.uniform(0, 750)
+        r = rng.uniform(1.5, 4)
+        d.el(x, y, r, r, blend(WALL, WALL_D, rng.uniform(0.3, 0.8)))
+    # arched window, dawn outside
+    d.rr(56, 84, 316, 470, 120, WOOD_D)
+    d.rr(74, 102, 298, 452, 104, (252, 214, 160))
+    d.el(236, 196, 44, 44, (255, 176, 92))
+    d.poly([(74, 452), (150, 330), (226, 420), (298, 350), (298, 452)], (140, 168, 140))
+    d.poly([(74, 452), (120, 380), (200, 452)], (110, 148, 116))
+    d.rect(180, 110, 192, 452, WOOD_D)
+    d.rect(74, 268, 298, 280, WOOD_D)
+    for x, y in [(110, 150), (140, 210), (250, 140), (120, 320)]:
+        d.line((x - 8, y), (x + 8, y), 5, (255, 244, 210))
+        d.line((x, y - 8), (x, y + 8), 5, (255, 244, 210))
+    # hanging lamps
     for lx in (470, 700, 912):
-        p.line([(lx, 0), (lx, 96)], WOOD_D, 5)
-        p.el([lx - 92, 78, lx + 92, 262], (255, 206, 110, 52))
-        p.poly([(lx - 58, 150), (lx + 58, 150), (lx + 26, 92), (lx - 26, 92)],
-               TEAL_D)
-        p.el([lx - 20, 140, lx + 20, 182], (255, 224, 150))
-    # menu board, right
-    p.rr([756, 196, 972, 452], 16, WOOD_D)
-    p.rr([772, 212, 956, 436], 10, (64, 78, 72))
-    p.text((864, 252), "MENU", 34, (255, 240, 210))
-    p.line([(806, 282), (922, 282)], (255, 240, 210), 3)
-    for i, item in enumerate(["latte .... 3", "mocha .... 4", "nap ...... free"]):
-        p.text((864, 322 + i * 42), item, 25, (226, 238, 226))
-    # shelf of cups, centre-top
-    p.rr([386, 300, 716, 320], 6, WOOD)
-    for i, cx in enumerate((430, 512, 594, 672)):
-        col = [(214, 96, 84), TEAL, (240, 190, 92), (150, 116, 180)][i]
-        p.rr([cx - 30, 256, cx + 30, 302], 8, col)
-        p.arc([cx + 22, 262, cx + 52, 296], -80, 80, col, 8)
-    # bunting across the top
-    p.curve((330, 40), (640, 110), (990, 30), WOOD_D, 4)
-    cols = [(214, 96, 84), (240, 190, 92), TEAL, PINK, (150, 116, 180)]
-    for i in range(9):
-        t = 0.06 + i * 0.11
-        x = (1 - t) ** 2 * 330 + 2 * (1 - t) * t * 640 + t * t * 990
-        y = (1 - t) ** 2 * 40 + 2 * (1 - t) * t * 110 + t * t * 30
-        p.poly([(x - 24, y), (x + 24, y), (x, y + 48)], cols[i % len(cols)])
-
-    # ---- counter
-    p.rr([-10, 788, 1034, 1034], 4, WOOD_D)
-    p.rr([-10, 756, 1034, 806], 10, WOOD)
-    p.line([(0, 758), (1024, 758)], (196, 144, 96), 5)
-    for x in range(60, 1024, 150):
-        p.line([(x, 830), (x, 1010)], (104, 62, 38), 4)
-    p.el([120, 862, 910, 930], (0, 0, 0, 34))
-
-    # ---- the owl, centre-left, leaning into the pour
-    cx, cy = 408, 520
-    p.el([cx - 196, cy + 196, cx + 196, cy + 268], (0, 0, 0, 36))
-    # ruffled ear tufts: filled feather spikes, one flopped over
-    for sx, flip in [(cx - 128, -1), (cx + 128, 1)]:
-        for k, (lean, ln) in enumerate([(6, 96), (34, 84), (62, 64)]):
-            a = math.radians(-90 + flip * lean)
-            tip = (sx + math.cos(a) * ln, (cy - 192) + math.sin(a) * ln)
-            base_a = (sx - flip * 30, cy - 176 + k * 10)
-            base_b = (sx + flip * 34, cy - 196 + k * 16)
-            p.poly([base_a, tip, base_b], OWL)
-            p.line([(sx, cy - 188), tip], OWL_D, 4)
-    # round body
-    p.el([cx - 202, cy - 226, cx + 202, cy + 252], OWL)
-    p.el([cx - 202, cy - 226, cx + 202, cy + 252], None, OWL_D, 4)
-    p.feathers(cx, cy + 60, 168, 34, OWL_D)
-    p.feathers(cx, cy - 120, 150, 20, OWL_L, squash=0.7)
+        d.line((lx, 0), (lx, 92), 6, INK)
+        d.el(lx, 150, 76, 76, (255, 226, 160))
+        d.poly([(lx - 58, 140), (lx + 58, 140), (lx + 26, 88), (lx - 26, 88)], TEAL_D)
+        d.el(lx, 146, 20, 20, (255, 214, 120))
+    # menu board
+    d.rr(748, 188, 980, 460, 18, WOOD_D)
+    d.rr(762, 202, 966, 446, 12, (58, 66, 64))
+    d.text("MENU", 864, 224, 6, CREAM)
+    d.line((800, 282), (928, 282), 4, (214, 196, 160))
+    d.text("LATTE .. 3", 864, 304, 4, (240, 230, 205))
+    d.text("MOCHA .. 4", 864, 356, 4, (240, 230, 205))
+    d.text("NAP .. FREE", 864, 408, 4, (255, 205, 130))
+    # shelf with cups and jars
+    d.rect(372, 330, 700, 348, WOOD)
+    d.rect(372, 344, 700, 352, WOOD_D)
+    for i, col in enumerate([TEAL, PINK, APRON, (170, 196, 220), TEAL]):
+        x = 404 + i * 62
+        d.rr(x - 20, 292, x + 20, 330, 8, col)
+        d.arc(x + 24, 310, 12, 12, -80, 80, 6, col)
+    for x, col in [(676, (214, 170, 110)), (640, (190, 140, 90))]:
+        d.rr(x - 16, 282, x + 16, 330, 8, col)
+        d.rect(x - 18, 274, x + 18, 284, WOOD_D)
+        for _ in range(7):
+            d.el(x + rng.uniform(-10, 10), rng.uniform(292, 322), 4, 3, (110, 72, 44))
+    # bunting
+    cols = [PINK, APRON, TEAL, (170, 196, 220), (244, 190, 120)]
+    pts = [(330 + i * 42, 60 + 34 * math.sin(i / 16 * math.pi)) for i in range(17)]
+    d.path(pts, 4, INK)
+    for i in range(16):
+        x0, y0 = pts[i]
+        x1, y1 = pts[i + 1]
+        d.poly([(x0, y0), (x1, y1), ((x0 + x1) / 2, max(y0, y1) + 40)], cols[i % len(cols)])
+    # counter
+    d.rect(0, 756, 1024, 1024, WOOD)
+    d.rect(0, 756, 1024, 786, blend(WOOD, (255, 235, 200), 0.25))
+    for y in range(820, 1024, 52):
+        d.line((0, y), (1024, y), 4, WOOD_D)
+    for _ in range(46):
+        x, y = rng.uniform(0, 1024), rng.uniform(800, 1010)
+        d.line((x, y), (x + rng.uniform(30, 90), y), 3, blend(WOOD, WOOD_D, 0.55))
+    # ---- the owl ----
+    cx, cy = 446, 520
+    d.el(cx, 792, 240, 26, blend(WOOD, INK, 0.35))
+    d.poly([(cx - 168, cy - 196), (cx - 236, cy - 318), (cx - 74, cy - 252)], OWL_D)
+    d.poly([(cx + 168, cy - 196), (cx + 244, cy - 306), (cx + 78, cy - 254)], OWL_D)
+    d.el(cx, cy, 216, 252, OWL_D)
+    d.el(cx, cy - 6, 206, 242, OWL)
+    for _ in range(70):
+        a = rng.uniform(0, 2 * math.pi)
+        rr_ = rng.uniform(0.55, 0.97)
+        x, y = cx + 200 * rr_ * math.cos(a), cy + 236 * rr_ * math.sin(a)
+        d.arc(x, y, rng.uniform(12, 24), rng.uniform(8, 14), 20, 160, 5,
+              blend(OWL, OWL_D, rng.uniform(0.25, 0.7)))
+    # ruffled crown feathers, one sticking straight up
+    for dx, lean, ln in [(-70, -34, 66), (-24, -8, 92), (22, 30, 74), (66, 52, 58)]:
+        d.curve((cx + dx, cy - 238), (cx + dx + lean * 0.4, cy - 238 - ln * 0.6),
+                (cx + dx + lean, cy - 238 - ln), 13, OWL_D)
     # face disc
-    p.el([cx - 156, cy - 212, cx + 156, cy + 66], FACE)
-    p.el([cx - 156, cy - 212, cx + 156, cy + 66], None, (232, 206, 168), 4)
-    # left eye wide and earnest, right eye half-shut with lashes
-    p.el([cx - 116, cy - 156, cx - 18, cy - 52], (255, 255, 255), INK, 4)
-    p.el([cx - 92, cy - 140, cx - 40, cy - 72], (52, 36, 30))
-    p.el([cx - 82, cy - 132, cx - 60, cy - 108], (255, 255, 255))
-    p.el([cx + 18, cy - 156, cx + 116, cy - 52], (255, 255, 255), INK, 4)
-    p.el([cx + 42, cy - 118, cx + 92, cy - 66], (52, 36, 30))
-    p.el([cx + 54, cy - 110, cx + 72, cy - 92], (255, 255, 255))
-    # heavy lid sagging over the top half of the eye, curved edge
-    p.chord([cx + 16, cy - 160, cx + 118, cy - 48], 180, 360, OWL_L)
-    p.arc([cx + 16, cy - 160, cx + 118, cy - 48], 180, 360, OWL_D, 5)
-    p.curve((cx + 18, cy - 104), (cx + 67, cy - 84), (cx + 116, cy - 104),
-            OWL_D, 8)
-    for dx in (30, 58, 86):                             # sleepy lashes
-        p.line([(cx + dx, cy - 100), (cx + dx - 6, cy - 82)], INK, 5)
-    # brows: one up (effort), one drooping (sleep)
-    p.curve((cx - 118, cy - 176), (cx - 67, cy - 198), (cx - 16, cy - 178),
-            OWL_D, 10)
-    p.curve((cx + 20, cy - 168), (cx + 67, cy - 158), (cx + 114, cy - 170),
-            OWL_D, 10)
-    # beak + tongue tip of concentration
-    p.poly([(cx - 26, cy - 56), (cx + 26, cy - 56), (cx, cy - 8)],
-           (240, 158, 62), (206, 120, 40), 3)
-    p.el([cx + 14, cy - 24, cx + 44, cy + 8], PINK, (214, 116, 110), 3)
-    p.line([(cx + 29, cy - 18), (cx + 29, cy + 2)], (214, 116, 110), 3)
-    # blush + a stray feather stuck to the cheek
-    p.el([cx - 150, cy - 62, cx - 88, cy - 26], (244, 164, 140, 140))
-    p.el([cx + 92, cy - 62, cx + 150, cy - 26], (244, 164, 140, 140))
-    p.curve((cx - 138, cy - 40), (cx - 168, cy - 8), (cx - 150, cy + 30),
-            (255, 252, 244), 13)
-    p.line([(cx - 140, cy - 34), (cx - 152, cy + 24)], (214, 204, 186), 3)
-    # floating Zzz
-    p.text((cx + 178, cy - 268), "z", 40, (120, 104, 160), angle=-12)
-    p.text((cx + 222, cy - 326), "Z", 56, (120, 104, 160), angle=-8)
-    p.text((cx + 278, cy - 394), "Z", 76, (104, 88, 150), angle=-4)
-    # apron with straps, pocket, first-day badge
-    p.line([(cx - 96, cy + 44), (cx - 138, cy - 30)], APRON_D, 17)
-    p.line([(cx + 96, cy + 44), (cx + 138, cy - 30)], APRON_D, 17)
-    p.poly([(cx - 118, cy + 38), (cx + 118, cy + 38), (cx + 152, cy + 252),
-            (cx - 152, cy + 252)], APRON)
-    p.poly([(cx - 118, cy + 38), (cx + 118, cy + 38), (cx + 152, cy + 252),
-            (cx - 152, cy + 252)], None, APRON_D, 4)
-    p.line([(cx - 128, cy + 120), (cx + 128, cy + 120)], APRON_D, 5)
-    p.rr([cx - 62, cy + 150, cx + 62, cy + 232], 12, APRON_D)
-    p.rr([cx - 52, cy + 160, cx + 52, cy + 222], 9, APRON)
-    p.text((cx, cy + 192), "OWL", 30, (255, 250, 238))
-    p.el([cx + 58, cy + 56, cx + 126, cy + 124], (255, 252, 244), APRON_D, 4)
-    p.text((cx + 92, cy + 82), "1st", 27, (198, 84, 72))
-    p.text((cx + 92, cy + 106), "DAY", 20, (198, 84, 72))
-    # little feet on the counter
+    d.el(cx, cy - 118, 158, 138, OWL_L)
+    d.el(cx - 66, cy - 132, 82, 88, FACE)
+    d.el(cx + 66, cy - 132, 82, 88, FACE)
+    d.el(cx, cy - 62, 74, 62, FACE)
+    # heavy brows: left drooping, right raised in effort
+    d.line((cx - 140, cy - 196), (cx - 34, cy - 176), 20, OWL_D)
+    d.line((cx + 36, cy - 214), (cx + 138, cy - 226), 20, OWL_D)
+    # left eye nearly shut, right eye wide and fixed on the mug
+    d.el(cx - 68, cy - 138, 34, 30, (255, 252, 244))
+    d.el(cx - 58, cy - 134, 15, 15, INK)
+    d.el(cx - 52, cy - 140, 5, 5, (255, 255, 255))
+    d.poly([(cx - 104, cy - 172), (cx - 30, cy - 172), (cx - 30, cy - 140),
+            (cx - 62, cy - 128), (cx - 104, cy - 142)], OWL_L)
+    d.arc(cx - 68, cy - 146, 38, 30, 15, 165, 7, INK)
+    for i in range(3):
+        d.line((cx - 96 + i * 26, cy - 122), (cx - 104 + i * 26, cy - 108), 5, INK)
+    d.el(cx + 70, cy - 140, 40, 42, (255, 252, 244))
+    d.el(cx + 88, cy - 130, 19, 19, INK)
+    d.el(cx + 95, cy - 138, 6, 6, (255, 255, 255))
+    d.arc(cx + 70, cy - 146, 44, 44, 200, 340, 7, INK)
+    # blush, beak, tongue out in concentration
+    d.el(cx - 132, cy - 74, 30, 17, PINK)
+    d.el(cx + 134, cy - 74, 30, 17, PINK)
+    d.poly([(cx - 26, cy - 92), (cx + 28, cy - 92), (cx + 4, cy - 48)], (240, 150, 52))
+    d.line((cx - 26, cy - 92), (cx + 28, cy - 92), 6, (198, 110, 34))
+    d.el(cx + 30, cy - 44, 17, 26, (244, 128, 140))
+    d.line((cx + 30, cy - 62), (cx + 30, cy - 28), 4, (214, 96, 112))
+    # Zzz drifting up
+    d.text("Z", cx + 196, cy - 262, 6, TEAL_D)
+    d.text("Z", cx + 244, cy - 316, 8, TEAL)
+    d.text("Z", cx + 306, cy - 386, 11, blend(TEAL, WALL, 0.35))
+    # apron with pocket, badge and a coffee stain
+    d.poly([(cx - 118, cy + 30), (cx + 118, cy + 30), (cx + 152, cy + 252),
+            (cx - 152, cy + 252)], APRON_D)
+    d.poly([(cx - 110, cy + 38), (cx + 110, cy + 38), (cx + 142, cy + 244),
+            (cx - 142, cy + 244)], APRON)
+    d.line((cx - 84, cy + 34), (cx - 40, cy - 30), 16, APRON_D)
+    d.line((cx + 84, cy + 34), (cx + 40, cy - 30), 16, APRON_D)
+    d.text("OWL", cx, cy + 78, 5, (255, 244, 214))
+    d.rr(cx - 58, cy + 150, cx + 58, cy + 222, 12, APRON_D)
+    d.rr(cx - 50, cy + 158, cx + 50, cy + 214, 10, blend(APRON, APRON_D, 0.45))
+    d.el(cx + 84, cy + 196, 22, 15, blend(APRON, COFFEE, 0.45))
+    d.el(cx - 96, cy + 66, 30, 30, TEAL)
+    d.el(cx - 96, cy + 66, 24, 24, CREAM)
+    d.text("1ST", cx - 96, cy + 48, 3, TEAL_D)
+    d.text("DAY", cx - 96, cy + 72, 3, TEAL_D)
+    # resting wing and feet
+    d.curve((cx - 196, cy + 6), (cx - 252, cy + 130), (cx - 176, cy + 228), 58, OWL_D)
+    d.curve((cx - 206, cy + 30), (cx - 244, cy + 128), (cx - 182, cy + 210), 34, OWL)
     for fx in (cx - 92, cx + 92):
-        for dx in (-24, 0, 24):
-            p.curve((fx, cy + 252), (fx + dx, cy + 272), (fx + dx * 1.5, cy + 268),
-                    (240, 158, 62), 11)
-    # left wing steadying the mug, right wing pouring
-    p.curve((cx - 176, cy + 70), (cx - 248, cy + 150), (cx - 196, cy + 224),
-            OWL_D, 62)
-    p.curve((cx - 176, cy + 70), (cx - 248, cy + 150), (cx - 196, cy + 224),
-            OWL, 48)
-    p.feathers(cx - 208, cy + 150, 52, 8, OWL_D)
-    p.curve((cx + 168, cy + 46), (cx + 268, cy - 6), (cx + 316, cy - 66),
-            OWL_D, 64)
-    p.curve((cx + 168, cy + 46), (cx + 268, cy - 6), (cx + 316, cy - 66),
-            OWL, 50)
-    p.feathers(cx + 252, cy + 8, 56, 8, OWL_D)
-
-    # ---- steel milk pitcher, tilted, in the raised wing
-    px, py = cx + 348, cy - 104
-    pitcher = Image.new("RGBA", (300 * S, 320 * S), (0, 0, 0, 0))
-    pd = ImageDraw.Draw(pitcher)
-    pd.polygon(pts([(70, 60), (210, 60), (238, 286), (44, 286)]),
-               fill=(196, 206, 214), outline=(130, 142, 152), width=5 * S)
-    pd.polygon(pts([(70, 60), (120, 60), (104, 286), (44, 286)]),
-               fill=(226, 234, 240))
-    pd.polygon(pts([(196, 60), (262, 26), (238, 92)]), fill=(176, 188, 198),
-               outline=(130, 142, 152), width=4 * S)   # spout
-    pd.arc(sc([196, 96, 292, 226]), -84, 84, fill=(130, 142, 152), width=15 * S)
-    pd.ellipse(sc([62, 42, 218, 82]), fill=(255, 250, 240),
-               outline=(130, 142, 152), width=4 * S)   # milk surface
-    pitcher = pitcher.rotate(38, resample=Image.BICUBIC, expand=True)
-    p.img.paste(pitcher, (int((px - 150) * S), int((py - 160) * S)), pitcher)
-    p.d = ImageDraw.Draw(p.img, "RGBA")
-    p.el([px - 66, py + 52, px + 6, py + 116], OWL)    # wing-tip grip
-    p.feathers(px - 30, py + 84, 34, 6, OWL_D)
-
-    # ---- the huge mug, foreground right
+        for toe in (-26, 0, 26):
+            d.line((fx, 766), (fx + toe, 792), 13, (240, 150, 52))
+    # ---- pitcher, wing and the pour ----
+    d.curve((cx + 150, cy + 40), (cx + 258, cy - 6), (690, 478), 62, OWL_D)
+    d.curve((cx + 158, cy + 34), (cx + 252, cy - 2), (686, 470), 38, OWL)
+    d.poly([(664, 336), (806, 296), (856, 472), (714, 522)], SILVER_D)
+    d.poly([(676, 344), (798, 308), (842, 464), (718, 508)], SILVER)
+    d.poly([(800, 302), (884, 362), (850, 470), (806, 420)], SILVER_D)
+    d.poly([(692, 352), (736, 340), (756, 486), (716, 498)], (226, 232, 238))
+    d.el(764, 318, 72, 24, SILVER_D)
+    d.el(764, 316, 60, 17, CREAM)
+    d.arc(668, 420, 44, 64, 90, 280, 16, SILVER_D)
+    d.el(692, 486, 40, 30, OWL_D)
+    for i in range(3):
+        d.arc(676 + i * 18, 500, 12, 16, 0, 180, 7, OWL)
+    # milk stream arcing into the mug
+    d.curve((868, 378), (906, 500), (768, 600), 13, CREAM)
+    d.curve((868, 378), (898, 498), (764, 596), 6, (255, 255, 255))
+    for x, y, r in [(884, 470, 6), (856, 540, 5), (806, 592, 6), (742, 618, 5)]:
+        d.el(x, y, r, r + 3, CREAM)
+    # ---- the huge mug and its crooked heart ----
     mx, my = 764, 700
-    p.el([mx - 216, my + 92, mx + 216, my + 140], (0, 0, 0, 38))  # saucer shadow
-    p.el([mx - 224, my + 74, mx + 224, my + 132], (255, 252, 246), (206, 196, 182), 4)
-    p.arc([mx + 150, my - 66, mx + 268, my + 62], -78, 78, TEAL_D, 30)  # handle
-    p.poly([(mx - 196, my - 96), (mx + 196, my - 96), (mx + 168, my + 96),
-            (mx - 168, my + 96)], TEAL)
-    p.poly([(mx - 196, my - 96), (mx - 110, my - 96), (mx - 96, my + 96),
-            (mx - 168, my + 96)], (84, 160, 160))      # glaze sheen
-    p.rr([mx - 168, my + 34, mx + 168, my + 58], 10, TEAL_D)  # stripe
-    # coffee surface, tall enough for the heart to read as a heart
-    p.el([mx - 196, my - 158, mx + 196, my - 38], COFFEE, TEAL_D, 6)
-    p.el([mx - 176, my - 150, mx + 176, my - 46], (128, 80, 46))
-    # THE crooked heart: one huge lobe, one tiny lobe, bent tip, drip
-    def heart_pts(scale=1.0):
-        seq = []
-        for i in range(121):
-            t = i / 120 * math.tau
-            hx = 16 * math.sin(t) ** 3
-            hy = (13 * math.cos(t) - 5 * math.cos(2 * t)
-                  - 2 * math.cos(3 * t) - math.cos(4 * t))
-            # lopsided: stretch the left, squash the right, shear the tip
-            stretch = 1.38 if hx < 0 else 0.6
-            x = mx - 10 + (hx * 4.7 * stretch + (10 - hy) * 0.95) * scale
-            y = my - 108 - hy * 4.35 * scale
-            seq.append((x, y))
-        return seq
-    p.poly(heart_pts(1.07), (92, 54, 30))   # dark outline so it pops
-    p.poly(heart_pts(), CREAM)
-    p.el([mx - 128, my - 138, mx - 76, my - 116], (255, 255, 250))  # sheen
-    p.el([mx + 118, my - 84, mx + 150, my - 62], CREAM)   # stray blob
-    p.curve((mx + 40, my - 66), (mx + 66, my - 44), (mx + 58, my - 22),
-            CREAM, 13)                                    # drip over the rim
-    p.el([mx + 44, my - 34, mx + 72, my - 6], CREAM)
-    # milk stream arcing from spout to coffee, with splash crown
-    sx, sy = px + 88, py - 40
-    p.curve((sx, sy), (sx + 52, sy + 120), (mx - 24, my - 104),
-            (255, 250, 240), 13)
-    p.curve((sx, sy), (sx + 52, sy + 120), (mx - 24, my - 104),
-            (255, 255, 255), 7)
-    for a in range(-150, -20, 26):
-        rad = math.radians(a)
-        p.line([(mx - 24, my - 104),
-                (mx - 24 + math.cos(rad) * 34, my - 104 + math.sin(rad) * 22)],
-               CREAM, 7)
-        p.el([mx - 24 + math.cos(rad) * 40 - 6, my - 104 + math.sin(rad) * 26 - 6,
-              mx - 24 + math.cos(rad) * 40 + 6, my - 104 + math.sin(rad) * 26 + 6],
-             CREAM)
-    # faint steam curls off the mug, kept clear of wing and pitcher
-    p.steam(mx - 158, my - 162, 96, color=(255, 255, 255, 96), width=11)
-    p.steam(mx + 162, my - 156, 80, color=(255, 255, 255, 96), width=11)
-    # croissant plate on the counter top, front-left
-    p.el([52, 776, 236, 826], (255, 252, 246), (206, 196, 182), 4)
-    for i, (ox, r) in enumerate([(-52, 28), (-20, 38), (14, 42), (46, 33),
-                                 (72, 23)]):
-        p.el([144 + ox - r, 792 - r * 0.72, 144 + ox + r, 792 + r * 0.72],
-             (222, 158, 84), (188, 116, 54), 3)
-    for ox in (-32, 0, 32):
-        p.arc([144 + ox - 21, 762, 144 + ox + 21, 822], 250, 110,
-              (188, 116, 54), 4)
-    # alarm clock on the counter: far too early
-    p.el([902, 706, 986, 790], (214, 96, 84), (160, 62, 52), 6)
-    p.el([912, 716, 976, 780], (255, 252, 244))
-    p.line([(944, 748), (944, 724)], INK, 5)
-    p.line([(944, 748), (962, 756)], INK, 5)
-    p.el([938, 742, 950, 754], INK)
-    p.el([894, 690, 932, 722], (240, 190, 92), (198, 146, 52), 4)
-    p.el([956, 690, 994, 722], (240, 190, 92), (198, 146, 52), 4)
-    return p.img.resize((1024, 1024), Image.LANCZOS)
+    d.el(mx, my + 140, 196, 30, blend(WOOD, INK, 0.3))
+    d.el(mx, my + 128, 188, 34, TEAL_D)
+    d.el(mx, my + 124, 176, 30, TEAL)
+    d.arc(mx + 168, my - 20, 62, 78, -78, 78, 30, TEAL_D)
+    d.arc(mx + 168, my - 20, 62, 78, -78, 78, 18, TEAL)
+    d.poly([(mx - 168, my - 128), (mx + 168, my - 128), (mx + 140, my + 104),
+            (mx - 140, my + 104)], TEAL_D)
+    d.poly([(mx - 158, my - 120), (mx + 158, my - 120), (mx + 132, my + 96),
+            (mx - 132, my + 96)], TEAL)
+    d.poly([(mx - 132, my - 108), (mx - 92, my - 108), (mx - 104, my + 84),
+            (mx - 122, my + 84)], blend(TEAL, (255, 255, 255), 0.22))
+    d.el(mx, my - 122, 168, 52, TEAL_D)
+    d.el(mx, my - 124, 156, 46, COFFEE)
+    d.el(mx, my - 126, 140, 40, blend(COFFEE, (255, 220, 180), 0.18))
+    # crooked heart: huge left lobe, tiny right lobe, bent tip
+    heart = []
+    for i in range(121):
+        t = i / 120 * 2 * math.pi
+        hx = 16 * math.sin(t) ** 3
+        hy = (13 * math.cos(t) - 5 * math.cos(2 * t)
+              - 2 * math.cos(3 * t) - math.cos(4 * t))
+        sx = 5.6 if hx < 0 else 2.5
+        heart.append((mx - 8 + hx * sx + (14 if hy < -8 else 0),
+                      my - 118 - hy * 2.1))
+    d.poly(heart, CREAM)
+    d.el(mx - 66, my - 140, 16, 8, (255, 255, 255))
+    d.el(mx + 96, my - 104, 26, 10, blend(COFFEE, CREAM, 0.35))
+    # steam curls (one shaped like a sleepy swirl)
+    for sx, ph in [(mx - 96, 0.0), (mx - 10, 1.6), (mx + 82, 3.1)]:
+        pts = [(sx + 20 * math.sin(ph + i / 22 * 2.4), my - 190 - i * 4.6)
+               for i in range(23)]
+        d.path(pts, 11, (255, 252, 244))
+    # croissant on a plate, beans, spoon, clock near closing
+    d.el(150, 856, 118, 26, TEAL_D)
+    d.el(150, 850, 108, 23, CREAM)
+    for i, (dx, dy, rx, ry) in enumerate([(-64, 8, 34, 24), (-30, -6, 38, 30),
+                                          (8, -10, 42, 34), (46, -4, 36, 28),
+                                          (76, 10, 30, 22)]):
+        d.el(150 + dx, 832 + dy, rx, ry, (216, 150, 78) if i % 2 else (232, 172, 96))
+        d.arc(150 + dx, 832 + dy, rx - 8, ry - 8, 200, 330, 5, (176, 112, 52))
+    for _ in range(16):
+        x, y = rng.uniform(330, 560), rng.uniform(856, 960)
+        d.el(x, y, 13, 9, (96, 58, 34))
+        d.line((x - 8, y), (x + 8, y), 3, (64, 36, 20))
+    d.line((596, 920), (700, 856), 10, SILVER_D)
+    d.el(712, 848, 26, 17, SILVER)
+    d.el(928, 884, 62, 62, WOOD_D)
+    d.el(928, 884, 52, 52, CREAM)
+    for a in range(0, 360, 30):
+        x = 928 + 42 * math.cos(math.radians(a))
+        y = 884 + 42 * math.sin(math.radians(a))
+        d.el(x, y, 4, 4, INK)
+    d.line((928, 884), (928, 848), 7, INK)
+    d.line((928, 884), (956, 900), 7, INK)
+    d.el(928, 884, 7, 7, (214, 84, 72))
+    # soft vignette
+    for i in range(26):
+        c = blend(WALL_D, INK, 0.10 + i * 0.012)
+        d.rect(0, i * 2, 1024, i * 2 + 2, blend(c, WALL, 0.55))
+        d.rect(0, 1022 - i * 2, 1024, 1024 - i * 2, blend(c, WOOD_D, 0.4))
+    return d
 
 
 def main():
-    out = os.environ.get("OUTPUT_DIR", "/output")
+    out = (os.environ.get("MAKEFUN_OUTPUT_DIR")
+           or os.environ.get("OUTPUT_DIR") or "/output")
     os.makedirs(out, exist_ok=True)
-    img = paint()
     path = os.path.join(out, "entry.png")
-    img.save(path, optimize=True)
-    if os.path.getsize(path) > 1_048_576:  # gate: at most 1 MiB
-        img.quantize(colors=256, method=Image.MEDIANCUT).save(
-            path, optimize=True)
-    print(path, img.size, os.path.getsize(path))
+    with open(path, "wb") as fh:
+        fh.write(paint().png_bytes())
+    os.chmod(path, 0o644)
 
 
 if __name__ == "__main__":
